@@ -523,44 +523,167 @@ function send(text){
 
 document.getElementById("composer").addEventListener("submit", function(e){ e.preventDefault(); send(input.value); });
 
-// --- Saisie vocale : le bouton micro (Web Speech API, gratuit, sans clé) ---
-// L'utilisateur parle au lieu de taper : le texte dicté remplit le champ,
-// il relit puis envoie. Si le navigateur ne supporte pas, le bouton se cache.
+// --- Saisie vocale : le micro (comme dans Muse : on parle, ça envoie) ---
+// Chemin 1 (navigateur web, Chrome) : Web Speech API, gratuit, sans clé —
+//   la question est envoyée automatiquement dès le résultat final.
+// Chemin 2 (app Android : le WebView n'a PAS SpeechRecognition) : on
+//   enregistre avec MediaRecorder, on envoie le WAV au Worker qui le
+//   transcrit avec Gemini (POST /transcribe), puis la question est
+//   envoyée automatiquement. Le bouton reste TOUJOURS visible.
 (function(){
   var micBtn = document.getElementById("mic");
   var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) { micBtn.style.display = "none"; return; }
-  var rec = new SR();
-  rec.lang = "fr-FR";
-  rec.interimResults = true;
+  var hasRecorder = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
   var recording = false, baseText = "";
   function grow(){ input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 120) + "px"; }
+  function setMicUI(on){
+    recording = on;
+    if (on) { micBtn.classList.add("recording"); micBtn.textContent = "⏺️"; input.placeholder = "Je t'écoute… parle maintenant 🎙️"; }
+    else { micBtn.classList.remove("recording"); micBtn.textContent = "🎙️"; input.placeholder = "Écris ou parle… en français ou lingala"; }
+  }
+  function denyMsg(){ alert("Autorise le micro pour parler à AimantGPT 🎙️"); }
+
+  // ---------- Chemin 1 : Web Speech API (web) ----------
+  var rec = null;
+  if (SR) {
+    rec = new SR();
+    rec.lang = "fr-FR";
+    rec.interimResults = true;
+    rec.onstart = function(){ setMicUI(true); };
+    rec.onend = function(){ setMicUI(false); input.focus(); };
+    rec.onresult = function(e){
+      var interim = "", fin = "";
+      for (var i = e.resultIndex; i < e.results.length; i++) {
+        if (e.results[i].isFinal) fin += e.results[i][0].transcript;
+        else interim += e.results[i][0].transcript;
+      }
+      if (fin) {
+        var q = (baseText + fin).trim();
+        setMicUI(false);
+        try { rec.stop(); } catch(err){}
+        if (q) send(q); // envoi automatique, comme dans Muse
+      } else {
+        input.value = baseText + interim;
+        grow();
+      }
+    };
+    rec.onerror = function(e){
+      if (e.error === "not-allowed" || e.error === "service-not-allowed") denyMsg();
+      setMicUI(false);
+    };
+  }
+
+  // ---------- Chemin 2 : MediaRecorder + transcription (app Android) ----------
+  function encodeWAV16k(audioBuf){
+    // Rééchantillonne en PCM 16 kHz mono 16 bits (WAV), en JS pur.
+    var ch0 = audioBuf.getChannelData(0);
+    var ratio = audioBuf.sampleRate / 16000;
+    var len = Math.max(1, Math.floor(ch0.length / ratio));
+    var out = new Int16Array(len);
+    for (var i = 0; i < len; i++) {
+      var s = ch0[Math.floor(i * ratio)] || 0;
+      if (s > 1) s = 1; else if (s < -1) s = -1;
+      out[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+    }
+    var buf = new ArrayBuffer(44 + out.length * 2);
+    var v = new DataView(buf);
+    function wstr(off, s){ for (var j = 0; j < s.length; j++) v.setUint8(off + j, s.charCodeAt(j)); }
+    wstr(0, "RIFF"); v.setUint32(4, 36 + out.length * 2, true); wstr(8, "WAVE");
+    wstr(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, 16000, true); v.setUint32(28, 16000 * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    wstr(36, "data"); v.setUint32(40, out.length * 2, true);
+    new Uint8Array(buf).set(new Uint8Array(out.buffer), 44);
+    return new Blob([buf], { type: "audio/wav" });
+  }
+  function blobToBase64(blob){
+    return new Promise(function(resolve, reject){
+      var r = new FileReader();
+      r.onload = function(){ resolve(String(r.result).split(",")[1]); };
+      r.onerror = reject;
+      r.readAsDataURL(blob);
+    });
+  }
+  function transcribeAndSend(blob){
+    input.placeholder = "Transcription en cours… 🎙️";
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) {
+      input.placeholder = "Écris ou parle… en français ou lingala";
+      alert("La transcription vocale n'est pas disponible sur cet appareil.");
+      return;
+    }
+    var ac = new AC();
+    try { if (ac.resume) ac.resume(); } catch(e){}
+    blob.arrayBuffer().then(function(ab){ return ac.decodeAudioData(ab); }).then(function(audioBuf){
+      return blobToBase64(encodeWAV16k(audioBuf));
+    }).then(function(b64){
+      return fetch(PROXY_URL + "transcribe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ audio: b64 })
+      });
+    }).then(function(res){
+      if (!res.ok) throw new Error("HTTP_" + res.status);
+      return res.json();
+    }).then(function(d){
+      var t = (d && d.text) ? String(d.text).trim() : "";
+      try { if (ac.close) ac.close(); } catch(e){}
+      input.placeholder = "Écris ou parle… en français ou lingala";
+      if (t) send(t); // envoi automatique, comme dans Muse
+      else {
+        input.placeholder = "Je n'ai rien entendu — réessaie 🎙️";
+        setTimeout(function(){ input.placeholder = "Écris ou parle… en français ou lingala"; }, 4000);
+      }
+    }).catch(function(){
+      try { if (ac.close) ac.close(); } catch(e){}
+      input.placeholder = "Écris ou parle… en français ou lingala";
+      alert("La transcription n'a pas marché — réessaie ou écris ta question.");
+    });
+  }
+
+  var mr = null, mrStream = null, mrChunks = [], mrTimer = null;
+  function stopRecorder(){
+    if (mrTimer) { clearTimeout(mrTimer); mrTimer = null; }
+    if (mr && mr.state !== "inactive") { try { mr.stop(); } catch(e){} }
+  }
+  function startRecorder(){
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function(stream){
+      mrStream = stream;
+      mrChunks = [];
+      var opts = {};
+      if (window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported("audio/webm")) opts.mimeType = "audio/webm";
+      try { mr = new MediaRecorder(stream, opts); } catch(e){ mr = new MediaRecorder(stream); }
+      mr.ondataavailable = function(ev){ if (ev.data && ev.data.size) mrChunks.push(ev.data); };
+      mr.onstop = function(){
+        if (mrStream) { mrStream.getTracks().forEach(function(t){ try { t.stop(); } catch(e){} }); mrStream = null; }
+        setMicUI(false);
+        var blob = new Blob(mrChunks, { type: (mr && mr.mimeType) || "audio/webm" });
+        if (!blob.size) { input.placeholder = "Je n'ai rien entendu — réessaie 🎙️"; return; }
+        transcribeAndSend(blob);
+      };
+      mr.onerror = function(){ setMicUI(false); };
+      mr.start(250);
+      setMicUI(true);
+      mrTimer = setTimeout(function(){ stopRecorder(); }, 60000); // 60 s max, arrêt auto
+    }).catch(function(err){
+      if (err && (err.name === "NotAllowedError" || err.name === "SecurityError")) denyMsg();
+      else alert("Impossible d'utiliser le micro sur cet appareil.");
+    });
+  }
+
   micBtn.addEventListener("click", function(){
-    if (recording) { try { rec.stop(); } catch(e){} return; }
+    if (recording) {
+      if (rec) { try { rec.stop(); } catch(e){} }
+      stopRecorder();
+      return;
+    }
     baseText = input.value ? input.value.replace(/\s+$/, "") + " " : "";
-    try { rec.start(); } catch(e){}
+    if (SR) {
+      try { rec.start(); } catch(e){ setMicUI(false); }
+      return;
+    }
+    if (!hasRecorder) { alert("Le micro n'est pas disponible sur cet appareil — écris ta question."); return; }
+    startRecorder();
   });
-  rec.onstart = function(){
-    recording = true;
-    micBtn.classList.add("recording"); micBtn.textContent = "⏺️";
-    input.placeholder = "Je t'écoute… parle maintenant 🎙️";
-  };
-  rec.onend = function(){
-    recording = false;
-    micBtn.classList.remove("recording"); micBtn.textContent = "🎙️";
-    input.placeholder = "Écris ou parle… en français ou lingala";
-    input.focus();
-  };
-  rec.onresult = function(e){
-    var txt = "";
-    for (var i = e.resultIndex; i < e.results.length; i++) txt += e.results[i][0].transcript;
-    input.value = baseText + txt;
-    grow();
-  };
-  rec.onerror = function(e){
-    if (e.error === "not-allowed" || e.error === "service-not-allowed")
-      alert("Autorise le micro pour parler à AimantGPT 🎙️");
-  };
 })();
 input.addEventListener("input", function(){ input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 120) + "px"; });
 input.addEventListener("keydown", function(e){ if(e.key === "Enter" && !e.shiftKey){ e.preventDefault(); send(input.value); } });
