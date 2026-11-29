@@ -187,6 +187,8 @@
   @media (max-width:760px){
     #sidebar{position:fixed; z-index:40; height:100dvh; left:0; top:0; box-shadow:20px 0 50px rgba(0,0,0,.5);}
     #sidebar.hidden{margin-left:-300px;}
+    #side-backdrop{display:none; position:fixed; inset:0; background:rgba(0,0,0,.45); z-index:39;}
+    #side-backdrop.show{display:block;}
     .chips{grid-template-columns:1fr;}
     .msg{max-width:92%;}
   }
@@ -201,6 +203,7 @@
     <div id="conv-list"></div>
     <div class="side-foot">AimantGPT par Bizz AI Academy</div>
   </aside>
+  <div id="side-backdrop"></div>
 
   <main>
     <header class="topbar">
@@ -449,7 +452,7 @@ function renderList(){
     var b = document.createElement("button"); b.className = "del"; b.textContent = "🗑"; b.title = "Supprimer";
     b.onclick = function(e){ e.stopPropagation(); if(confirm("Supprimer cette conversation ?")) deleteConversation(c.id); };
     d.appendChild(s); d.appendChild(b);
-    d.onclick = function(){ activeId = c.id; renderList(); renderChat(); if(window.innerWidth < 761) sidebar.classList.add("hidden"); };
+    d.onclick = function(){ activeId = c.id; renderList(); renderChat(); if(window.innerWidth < 761) closeSidebar(); };
     listEl.appendChild(d);
   });
 }
@@ -695,10 +698,41 @@ document.querySelectorAll(".chip").forEach(function(ch){
 
 /* ---------- Sidebar / réglages ---------- */
 var sidebar = document.getElementById("sidebar");
-document.getElementById("menu-btn").onclick = function(){ sidebar.classList.toggle("hidden"); };
-document.getElementById("new-chat").onclick = function(){ newConversation(); if(window.innerWidth < 761) sidebar.classList.add("hidden"); };
-document.getElementById("home-btn").onclick = function(){ newConversation(); if(window.innerWidth < 761) sidebar.classList.add("hidden"); };
-if(window.innerWidth < 761) sidebar.classList.add("hidden");
+var sideBackdrop = document.getElementById("side-backdrop");
+function isMobile(){ return window.innerWidth < 761; }
+function syncBackdrop(){ sideBackdrop.classList.toggle("show", isMobile() && !sidebar.classList.contains("hidden")); }
+function closeSidebar(){ sidebar.style.transform = ""; sidebar.classList.add("hidden"); syncBackdrop(); }
+document.getElementById("menu-btn").onclick = function(){ sidebar.style.transform = ""; sidebar.classList.toggle("hidden"); syncBackdrop(); };
+document.getElementById("new-chat").onclick = function(){ newConversation(); if(isMobile()) closeSidebar(); };
+document.getElementById("home-btn").onclick = function(){ newConversation(); if(isMobile()) closeSidebar(); };
+sideBackdrop.addEventListener("click", closeSidebar);
+if(isMobile()) sidebar.classList.add("hidden");
+window.addEventListener("resize", syncBackdrop);
+/* Fermer le panneau en glissant vers la gauche (mobile) */
+(function(){
+  var startX = 0, startY = 0, dx = 0, dragging = false;
+  sidebar.addEventListener("touchstart", function(e){
+    if(!isMobile() || sidebar.classList.contains("hidden")) return;
+    var t = e.changedTouches[0]; startX = t.clientX; startY = t.clientY; dx = 0; dragging = true;
+  }, {passive:true});
+  sidebar.addEventListener("touchmove", function(e){
+    if(!dragging) return;
+    var t = e.changedTouches[0]; dx = t.clientX - startX; var dy = t.clientY - startY;
+    if(Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) && dx < 0){
+      e.preventDefault();
+      sidebar.style.transform = "translateX(" + Math.max(dx, -280) + "px)";
+    }
+  }, {passive:false});
+  sidebar.addEventListener("touchend", function(){
+    if(!dragging) return; dragging = false;
+    if(dx < -80){ closeSidebar(); }
+    else {
+      sidebar.style.transition = "transform .2s ease"; sidebar.style.transform = "";
+      setTimeout(function(){ sidebar.style.transition = ""; }, 220);
+    }
+    dx = 0;
+  }, {passive:true});
+})();
 
 /* ---------- Hauteur viewport robuste (visionneuses, webviews) ---------- */
 function fitHeight(){
